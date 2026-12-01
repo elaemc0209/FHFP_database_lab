@@ -1,0 +1,25 @@
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
+
+# Build outputs
+bin/
+obj/
+*.user
+
+# Database artifacts
+*.bak
+*.mdf
+*.ldf
+*.trn
+
+# Archives / temp
+*.zip
+.tmp/
+tmp/
