@@ -16,14 +16,14 @@ BEGIN TRAN;
 INSERT INTO dbo.employee (employee_name, post) VALUES (N'张师傅', N'火化');
 DECLARE @emp BIGINT = SCOPE_IDENTITY();
 
-INSERT INTO dbo.resource_asset (resource_code, resource_type, location) VALUES (N'CC-01', N'冷藏柜', N'一号冷藏间');
+INSERT INTO dbo.resource_asset (resource_code, resource_type, location) VALUES (N'CC-T1', N'冷藏柜', N'一号冷藏间');
 DECLARE @cold BIGINT = SCOPE_IDENTITY();
-INSERT INTO dbo.resource_asset (resource_code, resource_type, location) VALUES (N'FH-01', N'火化机', N'火化车间');
+INSERT INTO dbo.resource_asset (resource_code, resource_type, location) VALUES (N'FH-T1', N'火化机', N'火化车间');
 DECLARE @furnace BIGINT = SCOPE_IDENTITY();
-INSERT INTO dbo.resource_asset (resource_code, resource_type, location) VALUES (N'VH-01', N'车辆', N'车库');
+INSERT INTO dbo.resource_asset (resource_code, resource_type, location) VALUES (N'VH-T1', N'车辆', N'车库');
 DECLARE @vehicle BIGINT = SCOPE_IDENTITY();
 
-INSERT INTO dbo.service_item (item_code, item_name, category, unit_price) VALUES (N'JC-01', N'遗体接运', N'基础', 300.00);
+INSERT INTO dbo.service_item (item_code, item_name, category, unit_price) VALUES (N'JC-T1', N'遗体接运', N'基础', 300.00);
 DECLARE @item BIGINT = SCOPE_IDENTITY();
 
 INSERT INTO dbo.client (client_name, id_card_no, phone, relation) VALUES (N'李明', N'110101199001011234', N'13800000000', N'子女');
