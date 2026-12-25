@@ -7,13 +7,14 @@
 
    内容：
      一、典型查询集（12 条：视图、连接、聚合、子查询、CTE、窗口函数、存储过程）
-     二、事务演示（提交、回滚、保存点与并发）
-     三、双会话并发验证说明（可选，配合两个 sqlcmd 窗口）
+     二、事务演示（独立演示数据 P8-DEMO-*：提交、回滚、保存点、并发）
+     三、双会话并发验证说明（两个窗口，可选）
    说明：
-     - 脚本以只读查询为主；事务段所有演示最终都恢复到执行前基线，可重复执行。
-     - 事务段只依赖 03_seed.sql 的示例数据（BILL-2026-1102 / K-2026-1102）。
-       若库中没有这两条基线数据，会抛出 53001，避免误改其他数据。
-     - 双会话并发验证需要人工开两个窗口；脚本内给出可直接复制的命令。
+     - 查询集为只读；事务段使用独立演示数据 P8-DEMO-*，不改写
+       BILL-2026-1102 / K-2026-1102 等已有业务数据。
+     - 2.0 建立演示数据，2.1—2.5 做事务和并发演示，2.6 清理演示数据。
+       若在 2.1 提交后立即停止，只会留下 P8-DEMO-* 演示数据。
+     - 重复执行时 2.0 会先清理旧演示数据再重建；双会话测试前只执行 2.0 段。
    ============================================================ */
 
 USE FHFP_DB;
@@ -269,156 +270,159 @@ GO
 /* ============================================================
    二、事务演示
    ============================================================ */
-PRINT N'========== 二、事务演示 ==========';
+PRINT N'========== 二、事务演示（独立演示数据） ==========';
 
-/* 2.1 事务提交：补收 BILL-2026-1102 尾款 960，账单转“已结清”、案件转“已结算”
-   该段演示 COMMIT 后数据可见；为保持脚本可重复执行，随后在同一脚本中恢复基线。 */
-PRINT N'2.1 事务提交（补收尾款）';
-DECLARE @bill_no NVARCHAR(40) = N'BILL-2026-1102';
-DECLARE @case_no NVARCHAR(40) = N'K-2026-1102';
+/* 2.0 建立独立演示数据：不读写 BILL-2026-1102 / K-2026-1102 等业务记录 */
+PRINT N'2.0 准备独立演示数据（P8-DEMO-*）';
+BEGIN TRANSACTION;
 
-IF NOT EXISTS (SELECT 1 FROM dbo.charge_bill WHERE bill_no = @bill_no)
-    OR NOT EXISTS (SELECT 1 FROM dbo.service_case WHERE case_no = @case_no)
-BEGIN
-    THROW 53001, N'缺少 BILL-2026-1102 或 K-2026-1102，请先执行 03_seed.sql', 1;
-END
+DELETE FROM dbo.charge_bill
+ WHERE bill_no IN (N'P8-DEMO-BILL-1', N'P8-DEMO-BILL-2');
+DELETE FROM dbo.service_case
+ WHERE case_no IN (N'P8-DEMO-CASE-1', N'P8-DEMO-CASE-2');
+DELETE FROM dbo.deceased
+ WHERE id_card_no IN (N'P8-DEMO-ID-1', N'P8-DEMO-ID-2');
+DELETE FROM dbo.client
+ WHERE client_name = N'P8演示承办人';
 
-DECLARE @old_received DECIMAL(14, 2), @old_case_status NVARCHAR(12);
-SELECT @old_received = received
-FROM dbo.charge_bill
-WHERE bill_no = @bill_no;
+INSERT INTO dbo.client (client_name, id_card_no, phone, relation)
+VALUES (N'P8演示承办人', N'P8-DEMO-CLIENT', N'00000000000', N'其他');
 
-SELECT @old_case_status = case_status
-FROM dbo.service_case
-WHERE case_no = @case_no;
+DECLARE @p8_client_id BIGINT =
+    (SELECT client_id FROM dbo.client WHERE client_name = N'P8演示承办人');
 
+INSERT INTO dbo.deceased (deceased_name, id_card_no, gender, death_time, death_place)
+VALUES
+    (N'P8演示逝者1', N'P8-DEMO-ID-1', N'未知', NULL, N'P8演示数据'),
+    (N'P8演示逝者2', N'P8-DEMO-ID-2', N'未知', NULL, N'P8演示数据');
+
+DECLARE @p8_deceased1 BIGINT =
+    (SELECT deceased_id FROM dbo.deceased WHERE id_card_no = N'P8-DEMO-ID-1');
+DECLARE @p8_deceased2 BIGINT =
+    (SELECT deceased_id FROM dbo.deceased WHERE id_card_no = N'P8-DEMO-ID-2');
+
+INSERT INTO dbo.service_case (case_no, deceased_id, lead_client_id, case_status, accept_time)
+VALUES
+    (N'P8-DEMO-CASE-1', @p8_deceased1, @p8_client_id, N'待结算', SYSDATETIME()),
+    (N'P8-DEMO-CASE-2', @p8_deceased2, @p8_client_id, N'待结算', SYSDATETIME());
+
+DECLARE @p8_case1 BIGINT =
+    (SELECT case_id FROM dbo.service_case WHERE case_no = N'P8-DEMO-CASE-1');
+DECLARE @p8_case2 BIGINT =
+    (SELECT case_id FROM dbo.service_case WHERE case_no = N'P8-DEMO-CASE-2');
+
+INSERT INTO dbo.charge_bill (bill_no, case_id, receivable, received, bill_status, created_at)
+VALUES
+    (N'P8-DEMO-BILL-1', @p8_case1, 1000.00, 0.00, N'待结算', SYSDATETIME()),
+    (N'P8-DEMO-BILL-2', @p8_case2, 1000.00, 0.00, N'待结算', SYSDATETIME());
+
+COMMIT TRANSACTION;
+
+SELECT N'演示数据已建立' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
+FROM dbo.charge_bill b
+JOIN dbo.service_case sc ON sc.case_id = b.case_id
+WHERE b.bill_no IN (N'P8-DEMO-BILL-1', N'P8-DEMO-BILL-2')
+ORDER BY b.bill_no;
+GO
+
+/* 2.1 事务提交：只提交 P8-DEMO-BILL-1 / P8-DEMO-CASE-1 的演示数据 */
+PRINT N'2.1 事务提交（P8-DEMO-BILL-1）';
 BEGIN TRANSACTION;
 
 UPDATE dbo.charge_bill
    SET received = receivable
- WHERE bill_no = @bill_no;
+ WHERE bill_no = N'P8-DEMO-BILL-1';
 
 UPDATE dbo.service_case
    SET case_status = N'已结算'
- WHERE case_no = @case_no;
+ WHERE case_no = N'P8-DEMO-CASE-1';
 
 SELECT N'事务内（COMMIT 前）' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
 FROM dbo.charge_bill b
 JOIN dbo.service_case sc ON sc.case_id = b.case_id
-WHERE b.bill_no = @bill_no;
+WHERE b.bill_no = N'P8-DEMO-BILL-1';
 
 COMMIT TRANSACTION;
 
 SELECT N'提交后（COMMIT 后可见）' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
 FROM dbo.charge_bill b
 JOIN dbo.service_case sc ON sc.case_id = b.case_id
-WHERE b.bill_no = @bill_no;
-
-/* 恢复基线，保证 05_queries.sql 可重复执行；触发器会按金额自动把账单状态归位 */
-BEGIN TRANSACTION;
-
-UPDATE dbo.charge_bill
-   SET received = @old_received
- WHERE bill_no = @bill_no;
-
-UPDATE dbo.service_case
-   SET case_status = @old_case_status
- WHERE case_no = @case_no;
-
-COMMIT TRANSACTION;
-
-SELECT N'已恢复基线' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
-FROM dbo.charge_bill b
-JOIN dbo.service_case sc ON sc.case_id = b.case_id
-WHERE b.bill_no = @bill_no;
+WHERE b.bill_no = N'P8-DEMO-BILL-1';
 GO
 
-/* 2.2 事务回滚：事务内把账单改成已结清、案件改成已结算，ROLLBACK 后全部消失 */
-PRINT N'2.2 事务回滚（补收后撤销）';
-DECLARE @bill_no NVARCHAR(40) = N'BILL-2026-1102';
-DECLARE @case_no NVARCHAR(40) = N'K-2026-1102';
-
-IF NOT EXISTS (SELECT 1 FROM dbo.charge_bill WHERE bill_no = @bill_no)
-    OR NOT EXISTS (SELECT 1 FROM dbo.service_case WHERE case_no = @case_no)
-BEGIN
-    THROW 53001, N'缺少 BILL-2026-1102 或 K-2026-1102，请先执行 03_seed.sql', 1;
-END
-
+/* 2.2 事务回滚：只修改 P8-DEMO-BILL-2 / P8-DEMO-CASE-2 */
+PRINT N'2.2 事务回滚（P8-DEMO-BILL-2）';
 BEGIN TRANSACTION;
 
 UPDATE dbo.charge_bill
    SET received = receivable
- WHERE bill_no = @bill_no;
+ WHERE bill_no = N'P8-DEMO-BILL-2';
 
 UPDATE dbo.service_case
    SET case_status = N'已结算'
- WHERE case_no = @case_no;
+ WHERE case_no = N'P8-DEMO-CASE-2';
 
 SELECT N'回滚前' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
 FROM dbo.charge_bill b
 JOIN dbo.service_case sc ON sc.case_id = b.case_id
-WHERE b.bill_no = @bill_no;
+WHERE b.bill_no = N'P8-DEMO-BILL-2';
 
 ROLLBACK TRANSACTION;
 
 SELECT N'回滚后' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
 FROM dbo.charge_bill b
 JOIN dbo.service_case sc ON sc.case_id = b.case_id
-WHERE b.bill_no = @bill_no;
+WHERE b.bill_no = N'P8-DEMO-BILL-2';
 GO
 
-/* 2.3 保存点：先收 100，设保存点后再改案件状态，回滚到保存点只撤销后者 */
-PRINT N'2.3 保存点与部分回滚';
-DECLARE @bill_no NVARCHAR(40) = N'BILL-2026-1102';
-DECLARE @case_no NVARCHAR(40) = N'K-2026-1102';
-
+/* 2.3 保存点：只修改 P8-DEMO-BILL-2 / P8-DEMO-CASE-2 */
+PRINT N'2.3 保存点与部分回滚（P8-DEMO-BILL-2）';
 BEGIN TRANSACTION;
 
 UPDATE dbo.charge_bill
    SET received = CASE WHEN received + 100 <= receivable THEN received + 100 ELSE received END
- WHERE bill_no = @bill_no;
+ WHERE bill_no = N'P8-DEMO-BILL-2';
 
 SAVE TRANSACTION p8_savepoint;
 
 UPDATE dbo.service_case
    SET case_status = N'已结算'
- WHERE case_no = @case_no;
+ WHERE case_no = N'P8-DEMO-CASE-2';
 
 SELECT N'回滚到保存点前' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
 FROM dbo.charge_bill b
 JOIN dbo.service_case sc ON sc.case_id = b.case_id
-WHERE b.bill_no = @bill_no;
+WHERE b.bill_no = N'P8-DEMO-BILL-2';
 
 ROLLBACK TRANSACTION p8_savepoint;
 
 SELECT N'回滚到保存点后' AS 阶段, b.bill_no, b.received, b.bill_status, sc.case_status
 FROM dbo.charge_bill b
 JOIN dbo.service_case sc ON sc.case_id = b.case_id
-WHERE b.bill_no = @bill_no;
+WHERE b.bill_no = N'P8-DEMO-BILL-2';
 
 ROLLBACK TRANSACTION;
 GO
 
-/* 2.4 乐观并发：读旧值 -> 模拟另一会话先改 -> 条件更新影响 0 行，避免覆盖别人的收款 */
-PRINT N'2.4 乐观并发（条件更新检测冲突）';
-DECLARE @bill_no NVARCHAR(40) = N'BILL-2026-1102';
+/* 2.4 单会话模拟：乐观并发条件更新，旧值不匹配时应影响 0 行 */
+PRINT N'2.4 单会话模拟：乐观并发（P8-DEMO-BILL-2）';
 DECLARE @expected_received DECIMAL(14, 2);
 
 SELECT @expected_received = received
 FROM dbo.charge_bill
-WHERE bill_no = @bill_no;
+WHERE bill_no = N'P8-DEMO-BILL-2';
 
 BEGIN TRANSACTION;
 
 /* 模拟另一个会话在本会话读完之后先收了 100 */
 UPDATE dbo.charge_bill
    SET received = received + 100
- WHERE bill_no = @bill_no;
+ WHERE bill_no = N'P8-DEMO-BILL-2';
 
 /* 本会话仍按先前读到的旧值做条件更新，应影响 0 行 */
 UPDATE dbo.charge_bill
    SET received = received + 900
- WHERE bill_no = @bill_no
+ WHERE bill_no = N'P8-DEMO-BILL-2'
    AND received = @expected_received;
 
 SELECT @@ROWCOUNT AS 条件更新影响行数;
@@ -426,45 +430,105 @@ SELECT @@ROWCOUNT AS 条件更新影响行数;
 ROLLBACK TRANSACTION;
 GO
 
-/* 2.5 悲观锁：事务内用 UPDLOCK + HOLDLOCK 占住目标账单行，观察锁等待 */
-PRINT N'2.5 悲观锁（UPDLOCK + HOLDLOCK）';
+/* 2.5 单会话持锁模拟：事务内占住 P8-DEMO-BILL-2，等待 3 秒后释放 */
+PRINT N'2.5 单会话持锁模拟（P8-DEMO-BILL-2）';
 BEGIN TRANSACTION;
 
 SELECT bill_no, received, bill_status
 FROM dbo.charge_bill WITH (UPDLOCK, HOLDLOCK)
-WHERE bill_no = N'BILL-2026-1102';
+WHERE bill_no = N'P8-DEMO-BILL-2';
 
-/* 给另一会话留出尝试更新的时间窗口；单会话执行时只是等待 3 秒 */
 WAITFOR DELAY '00:00:03';
 
 ROLLBACK TRANSACTION;
 GO
 
+/* 2.6 清理演示数据：完整执行后不留下 P8-DEMO-* 记录 */
+PRINT N'2.6 清理独立演示数据';
+BEGIN TRANSACTION;
+
+DELETE FROM dbo.charge_bill
+ WHERE bill_no IN (N'P8-DEMO-BILL-1', N'P8-DEMO-BILL-2');
+DELETE FROM dbo.service_case
+ WHERE case_no IN (N'P8-DEMO-CASE-1', N'P8-DEMO-CASE-2');
+DELETE FROM dbo.deceased
+ WHERE id_card_no IN (N'P8-DEMO-ID-1', N'P8-DEMO-ID-2');
+DELETE FROM dbo.client
+ WHERE client_name = N'P8演示承办人';
+
+COMMIT TRANSACTION;
+
+SELECT N'演示数据已清理' AS 阶段,
+       (SELECT COUNT(*) FROM dbo.charge_bill WHERE bill_no LIKE N'P8-DEMO-%') AS 遗留演示账单,
+       (SELECT COUNT(*) FROM dbo.service_case WHERE case_no LIKE N'P8-DEMO-%') AS 遗留演示案件;
+GO
+
+/* 2.7 核对已有业务数据：演示前后不应被改写 */
+PRINT N'2.7 现有业务数据核对';
+SELECT N'业务数据基线' AS 检查,
+       (SELECT received FROM dbo.charge_bill WHERE bill_no = N'BILL-2026-1102') AS 业务账单已收,
+       (SELECT bill_status FROM dbo.charge_bill WHERE bill_no = N'BILL-2026-1102') AS 业务账单状态,
+       (SELECT case_status FROM dbo.service_case WHERE case_no = N'K-2026-1102') AS 业务案件状态;
+GO
+
 /* ============================================================
    三、双会话并发验证说明（可选，人工执行）
    ------------------------------------------------------------
-   下面命令不在本脚本内自动执行，用于答辩时演示“锁等待/丢失更新”。
+   前置：先只执行本脚本的 2.0 段，建立 P8-DEMO-BILL-2；不要执行 2.6。
+   以下命令在两个 SSMS 窗口中按顺序执行。
 
-   会话 A（先执行，持有排他锁并等待 10 秒）：
-     USE FHFP_DB;
+   3.1 乐观并发（旧值条件更新影响 0 行）
+   窗口 A（先执行）：
+     DECLARE @old DECIMAL(14,2);
      BEGIN TRANSACTION;
-     SELECT bill_no, received, bill_status
-     FROM dbo.charge_bill WITH (UPDLOCK, HOLDLOCK)
-     WHERE bill_no = N'BILL-2026-1102';
+     SELECT @old = received
+     FROM dbo.charge_bill
+     WHERE bill_no = N'P8-DEMO-BILL-2';
      WAITFOR DELAY '00:00:10';
+
+     UPDATE dbo.charge_bill
+        SET received = received + 900
+      WHERE bill_no = N'P8-DEMO-BILL-2'
+        AND received = @old;
+     SELECT @@ROWCOUNT AS A条件更新影响行数;
      ROLLBACK TRANSACTION;
 
-   会话 B（在 A 等待期间执行，会阻塞，直到 A 提交或回滚）：
-     USE FHFP_DB;
+   窗口 B（在 A 等待的 10 秒内执行）：
      BEGIN TRANSACTION;
      UPDATE dbo.charge_bill
         SET received = received + 100
-      WHERE bill_no = N'BILL-2026-1102';
-     SELECT received, bill_status FROM dbo.charge_bill WHERE bill_no = N'BILL-2026-1102';
+      WHERE bill_no = N'P8-DEMO-BILL-2';
+     COMMIT TRANSACTION;
+
+   预期：B 先提交后，A 的条件更新影响行数为 0；A 回滚后
+   P8-DEMO-BILL-2 的 received 为 100、状态为“部分支付”。
+
+   3.2 悲观锁（第二个会话等待）
+   窗口 A（先执行，持锁 10 秒）：
+     BEGIN TRANSACTION;
+     SELECT bill_no, received, bill_status
+     FROM dbo.charge_bill WITH (UPDLOCK, HOLDLOCK)
+     WHERE bill_no = N'P8-DEMO-BILL-2';
+     WAITFOR DELAY '00:00:10';
      ROLLBACK TRANSACTION;
 
-   预期：B 在 A 释放锁前一直等待；A 回滚后 B 才能继续。若把 A 改为 COMMIT，
-   B 会看到 A 提交后的值，说明 UPDLOCK/HOLDLOCK 阻止了并发写覆盖。
+   窗口 B（在 A 持锁期间执行）：
+     BEGIN TRANSACTION;
+     UPDATE dbo.charge_bill
+        SET received = received + 100
+      WHERE bill_no = N'P8-DEMO-BILL-2';
+     SELECT received, bill_status
+     FROM dbo.charge_bill
+     WHERE bill_no = N'P8-DEMO-BILL-2';
+     ROLLBACK TRANSACTION;
+
+   预期：B 的 UPDATE 一直等待 A 的锁；A 执行 ROLLBACK 后 B 才继续，
+   并读到 B 自己事务内的 received=100、状态“部分支付”。
+   测试结束请执行 2.6 段清理 P8-DEMO-* 数据。
+
+   实测记录（SQL Server 2022 测试环境执行后填写）：
+   - 3.1 乐观并发：A 条件更新影响行数 = ______；最终 received = ______。
+   - 3.2 悲观锁：B 等待时间 = ______ ms；A 释放后 B 结果 = ______。
    ============================================================ */
 PRINT N'P8 查询与事务演示脚本执行完成';
 GO
