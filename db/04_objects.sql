@@ -469,7 +469,9 @@ BEGIN
 END
 GO
 
-/* 3.2 接运排班：司机岗位、车辆类型、车辆时段排他三重校验 */
+/* 3.2 接运排班：司机岗位、车辆类型、车辆时段排他三重校验
+   并发：事务内先锁案件行、再锁车辆资源行；同案/同车的并发排班在此排队，
+   后到的事务拿到锁后读到的是先提交的结果，不会用过期状态做判断 */
 CREATE OR ALTER PROCEDURE dbo.usp_schedule_transport
     @case_no       NVARCHAR(40),
     @driver_name   NVARCHAR(50),
@@ -486,8 +488,14 @@ BEGIN
         DECLARE @case_id BIGINT, @case_status NVARCHAR(12),
                 @driver_id BIGINT, @vehicle_id BIGINT, @vehicle_type NVARCHAR(20);
 
+        SET @depart_time = ISNULL(@depart_time, SYSDATETIME());
+
+        BEGIN TRANSACTION;
+
+        /* 锁案件行：案件状态校验与“推进到接运中”在同一事务内完成 */
         SELECT @case_id = case_id, @case_status = case_status
-        FROM dbo.service_case WHERE case_no = @case_no;
+        FROM dbo.service_case WITH (UPDLOCK, HOLDLOCK)
+        WHERE case_no = @case_no;
 
         IF @case_id IS NULL
             THROW 52011, N'排班失败：案件不存在', 1;
@@ -501,20 +509,19 @@ BEGIN
         IF @driver_id IS NULL
             THROW 52013, N'排班失败：没有该接运司机，或其岗位不是接运/已停用', 1;
 
+        /* 锁车辆资源行：同一辆车的并发排班在此排队，时段检查与插入在同一事务内 */
         SELECT @vehicle_id = resource_id, @vehicle_type = resource_type
-        FROM dbo.resource_asset
+        FROM dbo.resource_asset WITH (UPDLOCK, HOLDLOCK)
         WHERE resource_code = @vehicle_code AND is_active = 1;
 
         IF @vehicle_id IS NULL
             THROW 52014, N'排班失败：资源不存在或已停用', 1;
         IF @vehicle_type <> N'车辆'
             THROW 52015, N'排班失败：所选资源不是车辆', 1;
-
-        SET @depart_time = ISNULL(@depart_time, SYSDATETIME());
         IF @arrive_time IS NOT NULL AND @arrive_time < @depart_time
             THROW 52016, N'排班失败：到达时间早于出发时间', 1;
 
-        /* 资源排期排他：先在过程里给出可读错误，触发器兜底 */
+        /* 资源排期排他：持锁后检查，触发器兜底 */
         IF EXISTS (
             SELECT 1 FROM dbo.transport_run t
             WHERE t.vehicle_id = @vehicle_id
@@ -523,8 +530,6 @@ BEGIN
               AND @depart_time < ISNULL(t.arrive_time, CONVERT(DATETIME2(3), '9999-12-31'))
         )
             THROW 52017, N'排班失败：该车辆在所选时段已有接运任务（资源排期排他）', 1;
-
-        BEGIN TRANSACTION;
 
         INSERT dbo.transport_run (case_id, driver_id, vehicle_id, depart_time, arrive_time, plate_no)
         VALUES (@case_id, @driver_id, @vehicle_id, @depart_time, @arrive_time, @vehicle_code);
@@ -543,7 +548,10 @@ BEGIN
 END
 GO
 
-/* 3.3 入柜/换柜：关闭上一条未出藏记录，再开一条新记录 */
+/* 3.3 入柜/换柜：关闭上一条未出藏记录，再开一条新记录
+   状态白名单：仅“受理 / 核验中 / 接运中 / 在馆保管 / 待火化”允许入柜（换柜）；
+   已有火化记录的案件一律拒绝（如 K-2026-1102 已火化、状态停在待结算）。
+   并发：事务内先锁案件行、再锁目标柜位，同一案件/同一柜位的并发操作串行执行 */
 CREATE OR ALTER PROCEDURE dbo.usp_store_body
     @case_no     NVARCHAR(40),
     @locker_code NVARCHAR(40),
@@ -557,18 +565,33 @@ BEGIN
 
     BEGIN TRY
         DECLARE @case_id BIGINT, @case_status NVARCHAR(12),
-                @locker_id BIGINT, @locker_type NVARCHAR(20), @keeper_id BIGINT;
+                @locker_id BIGINT, @locker_type NVARCHAR(20), @keeper_id BIGINT,
+                @err_msg NVARCHAR(2048);
 
+        BEGIN TRANSACTION;
+
+        /* 锁案件行：状态、火化记录、柜位占用与后续写入在同一事务内完成 */
         SELECT @case_id = case_id, @case_status = case_status
-        FROM dbo.service_case WHERE case_no = @case_no;
+        FROM dbo.service_case WITH (UPDLOCK, HOLDLOCK)
+        WHERE case_no = @case_no;
 
         IF @case_id IS NULL
             THROW 52021, N'入柜失败：案件不存在', 1;
-        IF @case_status IN (N'已归档', N'已取消', N'已火化')
-            THROW 52022, N'入柜失败：案件当前状态不允许再入柜', 1;
 
+        /* 明确允许入柜的状态白名单（原黑名单放行了“待结算/已结算”） */
+        IF @case_status NOT IN (N'受理', N'核验中', N'接运中', N'在馆保管', N'待火化')
+        BEGIN
+            SET @err_msg = N'入柜失败：仅“受理/核验中/接运中/在馆保管/待火化”状态的案件允许入柜或换柜，当前状态为“' + @case_status + N'”';
+            THROW 52022, @err_msg, 1;
+        END
+
+        /* 火化记录检查：已有火化记录的遗体不能再入柜（兜住状态与事实不一致的情况） */
+        IF EXISTS (SELECT 1 FROM dbo.cremation_record WHERE case_id = @case_id)
+            THROW 52027, N'入柜失败：该案件已有火化记录，遗体不能再入柜', 1;
+
+        /* 锁目标柜位资源行：同一柜位的并发入柜在此排队 */
         SELECT @locker_id = resource_id, @locker_type = resource_type
-        FROM dbo.resource_asset
+        FROM dbo.resource_asset WITH (UPDLOCK, HOLDLOCK)
         WHERE resource_code = @locker_code AND is_active = 1;
 
         IF @locker_id IS NULL
@@ -585,15 +608,13 @@ BEGIN
 
         SET @in_time = ISNULL(@in_time, SYSDATETIME());
 
-        /* 柜位是否已被占用（未出藏 + 时间段重叠） */
+        /* 柜位是否已被占用（持锁后检查，触发器兜底） */
         IF EXISTS (
             SELECT 1 FROM dbo.custody_record k
             WHERE k.resource_id = @locker_id
               AND k.out_time IS NULL
         )
             THROW 52026, N'入柜失败：该冷藏柜当前已有遗体（柜位排他）', 1;
-
-        BEGIN TRANSACTION;
 
         /* 换柜：先把该案件当前在馆记录置为已出藏 */
         UPDATE dbo.custody_record
@@ -616,7 +637,9 @@ BEGIN
 END
 GO
 
-/* 3.4 火化办理：四项前置校验 + 落火化记录 + 推进案件状态 */
+/* 3.4 火化办理：四项前置校验 + 落火化记录 + 推进案件状态
+   并发：事务内锁定案件行，校验与写入同一事务；两个会话同时火化同一案件时，
+   后到者等待首个事务提交后读到状态“已火化”，被 52032 拒绝，uq_cremation_case 再兜底 */
 CREATE OR ALTER PROCEDURE dbo.usp_cremate
     @case_no       NVARCHAR(40),
     @operator_name NVARCHAR(50),
@@ -633,8 +656,12 @@ BEGIN
         DECLARE @case_id BIGINT, @case_status NVARCHAR(12), @deceased_id BIGINT,
                 @operator_id BIGINT, @furnace_id BIGINT, @furnace_type NVARCHAR(20);
 
+        BEGIN TRANSACTION;
+
+        /* 锁案件行：状态、火化唯一性、出藏、捐献释放与写入在同一事务内判断 */
         SELECT @case_id = case_id, @case_status = case_status, @deceased_id = deceased_id
-        FROM dbo.service_case WHERE case_no = @case_no;
+        FROM dbo.service_case WITH (UPDLOCK, HOLDLOCK)
+        WHERE case_no = @case_no;
 
         IF @case_id IS NULL
             THROW 52031, N'火化失败：案件不存在', 1;
@@ -676,8 +703,6 @@ BEGIN
 
         SET @cremate_time = ISNULL(@cremate_time, SYSDATETIME());
 
-        BEGIN TRANSACTION;
-
         INSERT dbo.cremation_record (case_id, operator_id, furnace_id, furnace_no, cremate_time, reviewer)
         VALUES (@case_id, @operator_id, @furnace_id, @furnace_code, @cremate_time, @reviewer);
 
@@ -694,7 +719,9 @@ BEGIN
 END
 GO
 
-/* 3.5 收款结算：超额拒收，状态由触发器归位，结清后推进案件状态 */
+/* 3.5 收款结算：超额拒收，状态由触发器归位，全部有效账单结清后才推进案件状态
+   并发：事务内先锁案件行、再锁账单行，收款条件与累加在同一事务内完成；
+   同一案件的多笔并发收款（含同一笔尾款）在此排队，后到者基于先提交的结果判断 */
 CREATE OR ALTER PROCEDURE dbo.usp_settle_bill
     @bill_no      NVARCHAR(40),
     @amount       DECIMAL(14,2),
@@ -706,45 +733,61 @@ BEGIN
 
     BEGIN TRY
         DECLARE @bill_id BIGINT, @case_id BIGINT, @receivable DECIMAL(14,2),
-                @received DECIMAL(14,2), @status_before NVARCHAR(10);
+                @received DECIMAL(14,2), @status_before NVARCHAR(10),
+                @case_status NVARCHAR(12);
 
-        SELECT @bill_id = bill_id, @case_id = case_id, @receivable = receivable,
+        /* 只用于定位案件（账单的 case_id 不会变更），真正的判断都在加锁之后 */
+        SELECT @case_id = case_id FROM dbo.charge_bill WHERE bill_no = @bill_no;
+
+        IF @case_id IS NULL
+            THROW 52041, N'收款失败：账单不存在', 1;
+        IF @amount IS NULL OR @amount <= 0
+            THROW 52043, N'收款失败：收款金额必须大于 0', 1;
+
+        BEGIN TRANSACTION;
+
+        /* 锁案件行：同一案件的收款/归档串行执行，避免两笔账单各自结清却都没看到对方 */
+        SELECT @case_status = case_status
+        FROM dbo.service_case WITH (UPDLOCK, HOLDLOCK)
+        WHERE case_id = @case_id;
+
+        /* 在事务内、持锁读取账单：状态、应收、已收均基于最新已提交数据判断 */
+        SELECT @bill_id = bill_id, @receivable = receivable,
                @received = received, @status_before = bill_status
-        FROM dbo.charge_bill WHERE bill_no = @bill_no;
+        FROM dbo.charge_bill WITH (UPDLOCK, HOLDLOCK)
+        WHERE bill_no = @bill_no;
 
         IF @bill_id IS NULL
             THROW 52041, N'收款失败：账单不存在', 1;
         IF @status_before IN (N'已作废', N'已退款')
             THROW 52042, N'收款失败：账单已作废或已退款，不能收款', 1;
-        IF @amount IS NULL OR @amount <= 0
-            THROW 52043, N'收款失败：收款金额必须大于 0', 1;
         IF @received + @amount > @receivable
             THROW 52044, N'收款失败：收款后金额将超过应收金额', 1;
 
-        BEGIN TRANSACTION;
-
+        /* 条件更新：除持锁读取外再带一次条件，杜绝在过期状态上累加 */
         UPDATE dbo.charge_bill
            SET received = received + @amount
-         WHERE bill_id = @bill_id;
+         WHERE bill_id = @bill_id
+           AND bill_status NOT IN (N'已作废', N'已退款')
+           AND received + @amount <= receivable;
 
-        /* 触发器已按金额归位状态，这里读回结果并驱动案件状态 */
+        IF @@ROWCOUNT = 0
+            THROW 52045, N'收款失败：账单状态已变化，本次收款未入账', 1;
+
+        /* 触发器已按金额归位状态，这里读回结果 */
         SELECT @bill_status = bill_status FROM dbo.charge_bill WHERE bill_id = @bill_id;
 
-        IF @bill_status = N'已结清'
-        BEGIN
+        /* 全部有效账单都结清（不再存在待结算/部分支付）之后，才推进案件状态；
+           已作废、已退款账单不参与判断；案件更新与账单更新在同一事务内提交 */
+        IF NOT EXISTS (
+            SELECT 1 FROM dbo.charge_bill
+            WHERE case_id = @case_id
+              AND bill_status IN (N'待结算', N'部分支付')
+        )
             UPDATE dbo.service_case
                SET case_status = N'已结算'
              WHERE case_id = @case_id
                AND case_status IN (N'已火化', N'待结算');
-
-            IF NOT EXISTS (
-                SELECT 1 FROM dbo.charge_bill
-                WHERE case_id = @case_id
-                  AND bill_status IN (N'待结算', N'部分支付')
-            )
-                UPDATE dbo.service_case SET case_status = N'已结算'
-                WHERE case_id = @case_id AND case_status = N'待结算';
-        END
 
         COMMIT TRANSACTION;
     END TRY
@@ -755,7 +798,9 @@ BEGIN
 END
 GO
 
-/* 3.6 案件归档：必须火化完成、账单清零、骨灰已处置去向明确 */
+/* 3.6 案件归档：必须火化完成、账单清零、骨灰已处置去向明确
+   并发：事务内锁定案件行，校验与写入同一事务；两个会话同时归档同一案件时，
+   后到者等待后读到“已归档”被 52052 拒绝；与收款并发时按案件行锁串行 */
 CREATE OR ALTER PROCEDURE dbo.usp_archive_case
     @case_no NVARCHAR(40)
 AS
@@ -767,8 +812,12 @@ BEGIN
         DECLARE @case_id BIGINT, @case_status NVARCHAR(12), @ash_status NVARCHAR(10),
                 @cremation_id BIGINT;
 
+        BEGIN TRANSACTION;
+
+        /* 锁案件行：状态、账单、骨灰去向与归档写入在同一事务内完成 */
         SELECT @case_id = case_id, @case_status = case_status
-        FROM dbo.service_case WHERE case_no = @case_no;
+        FROM dbo.service_case WITH (UPDLOCK, HOLDLOCK)
+        WHERE case_no = @case_no;
 
         IF @case_id IS NULL
             THROW 52051, N'归档失败：案件不存在', 1;
@@ -793,8 +842,6 @@ BEGIN
             THROW 52056, N'归档失败：尚未建立骨灰档案', 1;
         IF @ash_status = N'待领取'
             THROW 52057, N'归档失败：骨灰仍待领取，去向未明', 1;
-
-        BEGIN TRANSACTION;
 
         UPDATE dbo.service_case
            SET case_status = N'已归档',
