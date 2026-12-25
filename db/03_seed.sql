@@ -3,6 +3,15 @@
    目标：SQL Server 2019+
    执行：sqlcmd -S localhost -E -d FHFP_DB -b -I -f 65001 -i 03_seed.sql   （需先执行 01_tables.sql）
 
+   ★ 重置开关（默认关闭）
+   ----------------------------------------------------------------
+   开关是下方“重置开关”一节的变量 @RESET_EXISTING，默认 0：
+     - 0（默认）：只做空库初始化。17 张表全部为空时正常装载；
+                  库中已有任何一行数据时，在删除任何数据之前停止并抛出 53001，原有数据保持不变。
+     - 1（显式启用）：先清空 17 张表并重置自增，再整体装载，可重复执行。
+   需要清空重建时，把 @RESET_EXISTING 改为 1 后再执行本脚本。
+   整批装载在单个事务内完成（XACT_ABORT ON）：任何一步出错整批回滚，不会留下半套数据。
+
    数据集同时满足两个要求：
      (1) 覆盖一条完整业务流程：受理 → 核验 → 接运 → 在馆保管 → 火化 → 骨灰 → 结算 → 归档；
      (2) 覆盖主要异常分支：证明补发、换柜、合同改版、部分支付、押金退款、账单作废、
@@ -20,7 +29,7 @@
    S8  K-2026-1108  一次业务两张账单：主账单结清 + 预交押金全额退款，骨灰已安葬
    S9  K-2026-1109  同一逝者（王秀兰）归档后二次立案：骨灰迁出合葬
    ----------------------------------------------------------------
-   脚本可重复执行：先清空 17 张表并重置自增，再整体装载；全程单事务，出错整体回滚。
+   共 9 个场景，装载后 17 张表共 156 行。
    ============================================================ */
 
 USE FHFP_DB;
@@ -35,44 +44,78 @@ SET ARITHABORT ON;
 SET XACT_ABORT ON;
 GO
 
+/* ---------- 0. 重置开关与前置检查 ---------- */
+
+/* 重置开关：0 = 关闭（默认，只允许空库初始化）；1 = 显式启用（允许清空 17 张表后重建） */
+DECLARE @RESET_EXISTING BIT = 0;
+
+/* 17 张业务表中任意一张有数据即视为非空 */
+DECLARE @has_data BIT = CASE WHEN EXISTS (SELECT 1 FROM dbo.employee)
+                           OR EXISTS (SELECT 1 FROM dbo.resource_asset)
+                           OR EXISTS (SELECT 1 FROM dbo.service_item)
+                           OR EXISTS (SELECT 1 FROM dbo.client)
+                           OR EXISTS (SELECT 1 FROM dbo.deceased)
+                           OR EXISTS (SELECT 1 FROM dbo.death_certificate)
+                           OR EXISTS (SELECT 1 FROM dbo.service_case)
+                           OR EXISTS (SELECT 1 FROM dbo.contract)
+                           OR EXISTS (SELECT 1 FROM dbo.contract_item)
+                           OR EXISTS (SELECT 1 FROM dbo.transport_run)
+                           OR EXISTS (SELECT 1 FROM dbo.custody_record)
+                           OR EXISTS (SELECT 1 FROM dbo.cremation_record)
+                           OR EXISTS (SELECT 1 FROM dbo.ash_record)
+                           OR EXISTS (SELECT 1 FROM dbo.ash_storage)
+                           OR EXISTS (SELECT 1 FROM dbo.charge_bill)
+                           OR EXISTS (SELECT 1 FROM dbo.complaint)
+                           OR EXISTS (SELECT 1 FROM dbo.donation_coordination)
+                          THEN 1 ELSE 0 END;
+
+/* 非空库 + 开关关闭：删除前停止，不执行任何写操作 */
+IF @has_data = 1 AND @RESET_EXISTING = 0
+    THROW 53001, N'示例数据未装载：库中已有数据。为防止误删，默认不允许清空重建；如确需重置，请把脚本开头的 @RESET_EXISTING 改为 1 后重新执行。', 1;
+
 BEGIN TRAN;
 
-/* ---------- 0. 清空既有示例数据（子表 → 父表） ---------- */
-PRINT N'>> 清空既有数据';
-DELETE FROM dbo.donation_coordination;
-DELETE FROM dbo.complaint;
-DELETE FROM dbo.ash_storage;
-DELETE FROM dbo.ash_record;
-DELETE FROM dbo.cremation_record;
-DELETE FROM dbo.custody_record;
-DELETE FROM dbo.transport_run;
-DELETE FROM dbo.charge_bill;
-DELETE FROM dbo.contract_item;
-DELETE FROM dbo.contract;
-DELETE FROM dbo.service_case;
-DELETE FROM dbo.death_certificate;
-DELETE FROM dbo.deceased;
-DELETE FROM dbo.client;
-DELETE FROM dbo.service_item;
-DELETE FROM dbo.resource_asset;
-DELETE FROM dbo.employee;
+/* ---------- 0.2 清空既有示例数据（子表 → 父表；仅显式启用重置时执行） ---------- */
+IF @RESET_EXISTING = 1
+BEGIN
+    PRINT N'>> 已启用重置：清空 17 张表并重置自增';
+    DELETE FROM dbo.donation_coordination;
+    DELETE FROM dbo.complaint;
+    DELETE FROM dbo.ash_storage;
+    DELETE FROM dbo.ash_record;
+    DELETE FROM dbo.cremation_record;
+    DELETE FROM dbo.custody_record;
+    DELETE FROM dbo.transport_run;
+    DELETE FROM dbo.charge_bill;
+    DELETE FROM dbo.contract_item;
+    DELETE FROM dbo.contract;
+    DELETE FROM dbo.service_case;
+    DELETE FROM dbo.death_certificate;
+    DELETE FROM dbo.deceased;
+    DELETE FROM dbo.client;
+    DELETE FROM dbo.service_item;
+    DELETE FROM dbo.resource_asset;
+    DELETE FROM dbo.employee;
 
-DBCC CHECKIDENT ('dbo.employee', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.resource_asset', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.service_item', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.client', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.deceased', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.death_certificate', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.service_case', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.contract', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.transport_run', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.custody_record', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.cremation_record', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.ash_record', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.ash_storage', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.charge_bill', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.complaint', RESEED, 0) WITH NO_INFOMSGS;
-DBCC CHECKIDENT ('dbo.donation_coordination', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.employee', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.resource_asset', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.service_item', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.client', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.deceased', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.death_certificate', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.service_case', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.contract', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.transport_run', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.custody_record', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.cremation_record', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.ash_record', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.ash_storage', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.charge_bill', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.complaint', RESEED, 0) WITH NO_INFOMSGS;
+    DBCC CHECKIDENT ('dbo.donation_coordination', RESEED, 0) WITH NO_INFOMSGS;
+END
+ELSE
+    PRINT N'>> 空库初始化：未启用重置，跳过清空';
 
 /* ---------- 1. 基础主数据 ---------- */
 PRINT N'>> 1 员工 / 资源 / 服务项目';
@@ -390,10 +433,9 @@ INSERT INTO dbo.complaint
 
 COMMIT TRAN;
 PRINT N'>> 示例数据装载完成';
-GO
 
 /* ============================================================
-   四、装载结果自检
+   四、装载结果自检（与装载同一批，未装载时不会执行到这里）
    ============================================================ */
 
 /* 4.1 各表行数 */
@@ -415,7 +457,6 @@ UNION ALL SELECT N'账单', COUNT(*) FROM dbo.charge_bill
 UNION ALL SELECT N'投诉', COUNT(*) FROM dbo.complaint
 UNION ALL SELECT N'捐献协调', COUNT(*) FROM dbo.donation_coordination
 ORDER BY 表名;
-GO
 
 /* 4.2 业务流程总览：一条记录看清每件案子走到哪一步 */
 SELECT
@@ -438,7 +479,6 @@ SELECT
 FROM dbo.service_case c
 JOIN dbo.deceased d ON d.deceased_id = c.deceased_id
 ORDER BY c.case_no;
-GO
 
 /* 4.3 一致性自检：三项都应为 0，否则说明示例数据自相矛盾 */
 SELECT
@@ -457,4 +497,3 @@ SELECT
     (SELECT COUNT(*) FROM dbo.cremation_record cr
      WHERE NOT EXISTS (SELECT 1 FROM dbo.custody_record cu
                        WHERE cu.case_id = cr.case_id AND cu.out_time IS NOT NULL))  AS 火化前无出藏记录;
-GO
